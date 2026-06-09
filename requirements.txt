@@ -1,0 +1,22 @@
+# DumpIQ V2 — Python Dependencies  [Merged: Deep + Len + San]
+
+# ── Web Framework (FastAPI — replaces Flask) ───────────────────────────────────
+fastapi>=0.111.0            # HTTP server & REST API (replaces flask)
+uvicorn[standard]>=0.29.0   # ASGI server for FastAPI
+
+# ── Real-time SocketIO ────────────────────────────────────────────────────────
+python-socketio>=5.11.0     # SocketIO server (AsyncServer ASGI mode)
+
+# ── HTTP Client ────────────────────────────────────────────────────────────────
+requests>=2.31.0            # Truck Agent Server → DumpMap Server HTTP calls
+
+# ── Numerical / Geometry ───────────────────────────────────────────────────────
+numpy>=1.26.0               # Grid arrays, height map, occupancy matrix
+shapely>=2.0.0              # Polygon containment checks (dump polygon boundary)
+
+# ── Validation ────────────────────────────────────────────────────────────────
+pydantic>=2.0.0             # Request body models for FastAPI endpoints
+
+# ── PyTorch for PointNet PileNet model ───────────────────────────────────────
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch>=2.0.0
