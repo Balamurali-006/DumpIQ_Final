@@ -97,6 +97,7 @@ def _start_agents():
         t.start()
         print(f"[8001] Thread started for {agent.id} "
               f"[{agent.truck_class.upper()}: {agent.payload}t]")
+        time.sleep(0.5)
 
 
 # ── Lifespan: kick off agent bootstrap thread ─────────────────────────────────

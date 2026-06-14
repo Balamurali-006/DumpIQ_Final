@@ -16,6 +16,21 @@ if (-not (Test-Path $VenvPython)) {
     exit 1
 }
 
+# Port cleanup helper function to kill processes using the simulation ports (8000, 8001, 5173)
+function Stop-ProcessOnPort($Port) {
+    $proc = Get-NetTCPConnection -LocalPort $Port -ErrorAction SilentlyContinue
+    if ($proc) {
+        $pidToKill = $proc.OwningProcess | Select-Object -Unique
+        foreach ($p in $pidToKill) {
+            Write-Host "Stopping process $p using port $Port..." -ForegroundColor Yellow
+            Stop-Process -Id $p -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+Stop-ProcessOnPort 8000
+Stop-ProcessOnPort 8001
+Stop-ProcessOnPort 5173
+
 # Define log files
 $DumpMapLog = "$PSScriptRoot\dumpmap_server.log"
 $DumpMapErr = "$PSScriptRoot\dumpmap_server_error.log"

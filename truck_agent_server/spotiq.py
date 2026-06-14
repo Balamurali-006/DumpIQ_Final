@@ -120,10 +120,39 @@ def assign_target(truck_id: str,
 
     ordered_lane = _lane_spine(lane_entry_cell, lane_far_end_cell)
 
-    candidates = []
+    normal_candidates = []
+    danger_candidates = []
 
     # Previous dump centers from snapshot
     dump_centers = [tuple(dc) for dc in snapshot.get("dump_centers", [])]
+
+    # Also collect active targets of other trucks to avoid allocating the same spot
+    active_targets = []
+    for t in snapshot.get("trucks", []):
+        tid = t.get("id")
+        t_target = t.get("target")
+        if tid != truck_id and t_target:
+            active_targets.append(tuple(t_target))
+
+    # Combine both so we treat other trucks' targets exactly like completed dumps
+    forbidden_centers = list(dump_centers) + active_targets
+
+    # Build other truck paths to avoid cutting in front of them
+    other_truck_paths = set()
+    for t in snapshot.get("trucks", []):
+        tid = t.get("id")
+        if tid != truck_id:
+            t_cell = t.get("cell")
+            if t_cell:
+                _, tc = t_cell
+                limit = 25 if tc > 10 else 5
+                path_cells = [tuple(c) for c in t.get("path", [])]
+                for cell in path_cells[:limit]:
+                    if cell != truck_cell: # don't block our starting cell
+                        other_truck_paths.add(cell)
+
+    # Entry danger zone radius (in cells)
+    ENTRY_DANGER_RADIUS = 15
 
     # ── Phase 1, 2, 3: Find and score candidates ──────────────────────────────
     for r in range(rows):
@@ -134,9 +163,9 @@ def assign_target(truck_id: str,
             if height[r, c] > 0.1:
                 continue
 
-            # Enforce minimum distance from any existing dump centers (no overlapping piles)
+            # Enforce minimum distance from any existing dump centers or active targets (no overlapping piles)
             too_close = False
-            for dr, dc in dump_centers:
+            for dr, dc in forbidden_centers:
                 dist = math.sqrt((r - dr)**2 + (c - dc)**2)
                 if dist < 2 * dump_radius:
                     too_close = True
@@ -155,26 +184,35 @@ def assign_target(truck_id: str,
             dist_obs_m = dist_obs * cell_size
             dist_pile_m = dist_pile * cell_size
 
-            # 2. Payload scaling
+            # 2. Payload scaling (or startup edge-bias)
             payload_score = 0.0
-            if payload >= 200:
-                # Ultra/large trucks: prefer wide-open areas
-                if dist_obs_m > 12.0:
+            if len(dump_centers) < 5:
+                # At the starting, prefer cells near the boundaries (edges) for all trucks
+                if 3.0 <= dist_obs_m <= 8.0:
                     payload_score = 1.0
+                elif dist_obs_m < 3.0:
+                    payload_score = dist_obs_m / 3.0
                 else:
-                    payload_score = dist_obs_m / 12.0
-            elif payload >= 120:
-                # Mid-class trucks: prefer open areas
-                if dist_obs_m > 8.0:
-                    payload_score = 1.0
-                else:
-                    payload_score = dist_obs_m / 8.0
+                    payload_score = max(0.0, 1.0 - (dist_obs_m - 8.0) / 10.0)
             else:
-                # Small trucks: prefer edges
-                if 3.0 <= dist_obs_m <= 10.0:
-                    payload_score = 1.0
+                if payload >= 200:
+                    # Ultra/large trucks: prefer wide-open areas
+                    if dist_obs_m > 12.0:
+                        payload_score = 1.0
+                    else:
+                        payload_score = dist_obs_m / 12.0
+                elif payload >= 120:
+                    # Mid-class trucks: prefer open areas
+                    if dist_obs_m > 8.0:
+                        payload_score = 1.0
+                    else:
+                        payload_score = dist_obs_m / 8.0
                 else:
-                    payload_score = 0.5
+                    # Small trucks: prefer open areas but with smaller clearance threshold (5.0m)
+                    if dist_obs_m > 5.0:
+                        payload_score = 1.0
+                    else:
+                        payload_score = dist_obs_m / 5.0
 
             # 3. Pile adjacency
             pile_score = 0.0
@@ -187,33 +225,37 @@ def assign_target(truck_id: str,
 
             # Total heuristic score
             far_end_bias = dist_to_entry / max(rows, cols)
-            score = (vol_score * 0.3) + (payload_score * 0.2) + (pile_score * 0.2) + (far_end_bias * 0.3)
+            score = (vol_score * 0.3) + (payload_score * 0.2) + (pile_score * 0.4) + (far_end_bias * 0.1)
 
-            candidates.append((score, r, c))
+            # Separate into normal and danger zone candidates based on distance to lane_entry_cell
+            dist_to_lane_entry = math.sqrt((r - lane_entry_cell[0])**2 + (c - lane_entry_cell[1])**2)
+            if dist_to_lane_entry < ENTRY_DANGER_RADIUS:
+                danger_candidates.append((score, r, c))
+            else:
+                normal_candidates.append((score, r, c))
 
-    # Sort by highest score
-    candidates.sort(key=lambda x: x[0], reverse=True)
-
-    # Prevent blocking the entrance at the starting point if there is enough space elsewhere
-    entry_safe_dist = 8.0
-    has_far_space = any(
-        math.sqrt((r - lane_entry_cell[0])**2 + (c - lane_entry_cell[1])**2) >= entry_safe_dist
-        for score, r, c in candidates
-    )
-    if has_far_space:
-        candidates = [
-            (score, r, c) for score, r, c in candidates
-            if math.sqrt((r - lane_entry_cell[0])**2 + (c - lane_entry_cell[1])**2) >= entry_safe_dist
-        ]
+    # Sort both by highest score
+    normal_candidates.sort(key=lambda x: x[0], reverse=True)
+    danger_candidates.sort(key=lambda x: x[0], reverse=True)
 
     # Optional randomness in top-10 to prevent same-cell locking across trucks
-    if len(candidates) > 10:
-        top_10 = candidates[:10]
+    if len(normal_candidates) > 10:
+        top_10 = normal_candidates[:10]
         random.shuffle(top_10)
-        candidates = top_10 + candidates[10:]
+        normal_candidates = top_10 + normal_candidates[10:]
+    if len(danger_candidates) > 10:
+        top_10 = danger_candidates[:10]
+        random.shuffle(top_10)
+        danger_candidates = top_10 + danger_candidates[10:]
 
     # ── Phase 4 & 5: Kinematics, Reservations, and Connectivity ──────────────
-    for score, tr, tc in candidates:
+    
+    # Calculate safety margin for the current truck based on its width config
+    width_m = truck_cfg.get("width_m", 8.0)
+    safety_margin = max(1, int(math.ceil(width_m / (2.0 * cell_size))))
+
+    # Try normal candidates first
+    for score, tr, tc in normal_candidates:
         cell = (tr, tc)
 
         # 5a. Conflict / Reservation check
@@ -235,17 +277,62 @@ def assign_target(truck_id: str,
 
         # Build direct BFS path (allowing diagonal moves)
         path = _bfs_path(
-            start          = truck_cell,
-            end            = cell,
-            height         = height,
-            occupancy      = occupancy,
-            rows           = rows,
-            cols           = cols,
-            reserved_by    = reserved_by,
-            truck_id       = truck_id,
-            other_trucks   = other_truck_cells,
-            pile_threshold = 0.1,
-            allow_lane     = True
+            start             = truck_cell,
+            end               = cell,
+            height            = height,
+            occupancy         = occupancy,
+            rows              = rows,
+            cols              = cols,
+            reserved_by       = reserved_by,
+            truck_id          = truck_id,
+            other_trucks      = other_truck_cells,
+            pile_threshold    = 0.1,
+            allow_lane        = True,
+            safety_margin     = safety_margin,
+            other_truck_paths = other_truck_paths
+        )
+        if path is not None:
+            return {
+                "target_cell":   cell,
+                "approach_path": path,
+            }
+
+    # If no normal spots, fallback to danger zone spots
+    for score, tr, tc in danger_candidates:
+        cell = (tr, tc)
+
+        # 5a. Conflict / Reservation check
+        if _has_conflict(tr, tc, dump_radius, rows, cols, occupancy, reserved_by, truck_id):
+            continue
+
+        # Local Safety check
+        if not _is_safe_local(tr, tc, height, occupancy, cell_age, rows, cols,
+                               cooldown, max_height, max_slope, cell_size):
+            continue
+
+        # 4. Kinematic feasibility (Reverse approach simulation)
+        if not _is_kinematically_feasible(tr, tc, turn_rad, cell_size, occupancy, rows, cols):
+            continue
+
+        # 5b. BFS Connectivity check
+        if not _check_connectivity(cell, entry_cell, height, occupancy, dump_radius, rows, cols):
+            continue
+
+        # Build direct BFS path (allowing diagonal moves)
+        path = _bfs_path(
+            start             = truck_cell,
+            end               = cell,
+            height            = height,
+            occupancy         = occupancy,
+            rows              = rows,
+            cols              = cols,
+            reserved_by       = reserved_by,
+            truck_id          = truck_id,
+            other_trucks      = other_truck_cells,
+            pile_threshold    = 0.1,
+            allow_lane        = True,
+            safety_margin     = safety_margin,
+            other_truck_paths = other_truck_paths
         )
         if path is not None:
             return {
@@ -436,11 +523,14 @@ def _check_connectivity(dump_cell, entry_cell, height, occupancy, dump_radius, r
 
 def _bfs_path(start, end, height, occupancy, rows, cols,
               reserved_by, truck_id="", other_trucks=None,
-              pile_threshold=0.1, allow_lane=False):
+              pile_threshold=0.1, allow_lane=False,
+              own_dump_center=None, dump_radius=3,
+              safety_margin=0, other_truck_paths=None):
     """
     BFS from start → end.
     allow_lane=True means LANE cells are treated as passable (for seg3).
-    Respects PILE cells as blocked obstacles.
+    Respects PILE cells as blocked obstacles and keeps a physical safety_margin around them.
+    Also avoids path cells of other trucks in other_truck_paths to prevent cutting in front.
     """
     if other_trucks is None:
         other_trucks = set()
@@ -455,17 +545,51 @@ def _bfs_path(start, end, height, occupancy, rows, cols,
             return False
         if occ == OCCUPIED:
             return False
-        if occ == PILE:
-            return False  # never walk over an existing dump
         if (r, c) in other_trucks:
             return False
         owner = reserved_by.get((r, c))
         if owner and owner != truck_id:
             return False
-        if not allow_lane and occ == LANE:
-            pass  # lane cells ARE passable — trucks enter lane
-        if strict and height[r, c] >= pile_threshold:
+        if other_truck_paths is not None and (r, c) in other_truck_paths:
             return False
+
+        # Determine if this cell is part of the truck's own dump footprint
+        is_own_dump = False
+        if own_dump_center is not None:
+            dr = r - own_dump_center[0]
+            dc = c - own_dump_center[1]
+            if math.sqrt(dr**2 + dc**2) <= dump_radius:
+                is_own_dump = True
+
+        if not is_own_dump:
+            # Irrespective of dump size, the truck must not move inside other dumps
+            if occ == PILE or height[r, c] >= 0.1:
+                return False
+            
+            # Enforce safety margin from any OTHER pile cell, EXCEPT when the cell is on a designated road/lane
+            if safety_margin > 0 and occ not in (LANE, HAUL_ROAD, EXIT_ROAD):
+                for dr in range(-safety_margin, safety_margin + 1):
+                    for dc in range(-safety_margin, safety_margin + 1):
+                        if dr*dr + dc*dc > safety_margin*safety_margin:
+                            continue
+                        nr, nc = r + dr, c + dc
+                        if 0 <= nr < rows and 0 <= nc < cols:
+                            is_nb_own_dump = False
+                            if own_dump_center is not None:
+                                ndr = nr - own_dump_center[0]
+                                ndc = nc - own_dump_center[1]
+                                if math.sqrt(ndr**2 + ndc**2) <= dump_radius:
+                                    is_nb_own_dump = True
+                            
+                            if not is_nb_own_dump:
+                                if occupancy[nr, nc] == PILE or height[nr, nc] >= 0.1:
+                                    return False
+        else:
+            # For the truck's own dump, enforce normal/lenient limit to let it exit
+            limit = pile_threshold if strict else max(2.0, pile_threshold)
+            if height[r, c] >= limit:
+                return False
+
         return True
 
     def bfs(strict):
