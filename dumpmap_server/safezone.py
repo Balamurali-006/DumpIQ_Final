@@ -47,12 +47,62 @@ class SafeZone:
 
     def scan_full_map(self) -> Dict[Tuple[int,int], SafetyStatus]:
         dm = self.dm
+        rows, cols = dm.rows, dm.cols
+
+        # 1. Identify valid and boundary cells
+        is_boundary = np.isin(dm.occupancy, [BOUNDARY, HAUL_ROAD, EXIT_ROAD])
+
+        # 2. Get heights and compute max neighbor height difference
+        heights = dm.height
+        max_diff = np.zeros((rows, cols), dtype=np.float32)
+
+        # Shift in 4 directions to get neighbor differences, ignoring neighbors that are boundary/road
+        if rows > 1:
+            # Up neighbor
+            diff_up = np.abs(heights[1:, :] - heights[:-1, :])
+            valid_up = ~is_boundary[:-1, :]
+            max_diff[1:, :] = np.where(valid_up, np.maximum(max_diff[1:, :], diff_up), max_diff[1:, :])
+
+            # Down neighbor
+            diff_down = np.abs(heights[:-1, :] - heights[1:, :])
+            valid_down = ~is_boundary[1:, :]
+            max_diff[:-1, :] = np.where(valid_down, np.maximum(max_diff[:-1, :], diff_down), max_diff[:-1, :])
+
+        if cols > 1:
+            # Left neighbor
+            diff_left = np.abs(heights[:, 1:] - heights[:, :-1])
+            valid_left = ~is_boundary[:, :-1]
+            max_diff[:, 1:] = np.where(valid_left, np.maximum(max_diff[:, 1:], diff_left), max_diff[:, 1:])
+
+            # Right neighbor
+            diff_right = np.abs(heights[:, :-1] - heights[:, 1:])
+            valid_right = ~is_boundary[:, 1:]
+            max_diff[:, :-1] = np.where(valid_right, np.maximum(max_diff[:, :-1], diff_right), max_diff[:, :-1])
+
+        # Compute slope in degrees
+        slope_deg = np.degrees(np.arctan2(max_diff, dm.cell_size))
+
+        # 3. Determine safety status for each non-boundary cell
         result = {}
-        for r in range(dm.rows):
-            for c in range(dm.cols):
-                if dm.occupancy[r, c] in (BOUNDARY, HAUL_ROAD, EXIT_ROAD):
-                    continue
-                result[(r, c)] = self.check_cell((r, c))
+        non_boundary_indices = np.argwhere(~is_boundary)
+
+        ages = dm.cell_age
+        cooldown = self.cooldown_steps
+        max_slope = self.max_slope_degrees
+        max_height = self.max_pile_height
+
+        for r, c in non_boundary_indices:
+            # Cast numpy.int64 → plain int so FastAPI JSON encoder can serialize the keys
+            ri, ci = int(r), int(c)
+            if ages[ri, ci] < cooldown:
+                result[(ri, ci)] = SafetyStatus.COOLING
+            elif slope_deg[ri, ci] > max_slope:
+                result[(ri, ci)] = SafetyStatus.TOO_STEEP
+            elif heights[ri, ci] >= max_height:
+                result[(ri, ci)] = SafetyStatus.OVERLOAD
+            else:
+                result[(ri, ci)] = SafetyStatus.SAFE
+
         self._status_cache = result
         self._cache_step   = dm.step
         return result
