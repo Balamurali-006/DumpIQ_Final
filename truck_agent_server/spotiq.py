@@ -145,7 +145,7 @@ def assign_target(truck_id: str,
             t_cell = t.get("cell")
             if t_cell:
                 _, tc = t_cell
-                limit = 25 if tc > 10 else 5
+                limit = 6 if tc > 10 else 4
                 path_cells = [tuple(c) for c in t.get("path", [])]
                 for cell in path_cells[:limit]:
                     if cell != truck_cell: # don't block our starting cell

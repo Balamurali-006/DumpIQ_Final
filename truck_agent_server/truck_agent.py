@@ -205,6 +205,7 @@ class TruckAgent:
         cols = snapshot["cols"]
         occupancy = np.array(snapshot["occupancy"], dtype=np.int8).reshape(rows, cols)
         height    = np.array(snapshot["height"],    dtype=np.float32).reshape(rows, cols)
+        own_center = self.target
 
         # Build other truck positions and expand to their physical bounding boxes
         other_truck_cells = set()
@@ -256,9 +257,9 @@ class TruckAgent:
             pr, pc = path[i]
             p_occ = occupancy[pr, pc]
             is_own_dump = False
-            if target is not None:
-                tdr = pr - target[0]
-                tdc = pc - target[1]
+            if own_center is not None:
+                tdr = pr - own_center[0]
+                tdc = pc - own_center[1]
                 if math.sqrt(tdr**2 + tdc**2) <= self.dump_radius:
                     is_own_dump = True
             
@@ -270,9 +271,9 @@ class TruckAgent:
                         r, c = pr + dr, pc + dc
                         if 0 <= r < rows and 0 <= c < cols:
                             is_nb_own_dump = False
-                            if target is not None:
-                                ndr = r - target[0]
-                                ndc = c - target[1]
+                            if own_center is not None:
+                                ndr = r - own_center[0]
+                                ndc = c - own_center[1]
                                 if math.sqrt(ndr**2 + ndc**2) <= self.dump_radius:
                                     is_nb_own_dump = True
                             if not is_nb_own_dump:
@@ -290,6 +291,15 @@ class TruckAgent:
                 import torch
                 for i in range(lookahead):
                     nr, nc = path[i]
+                    is_own_dump = False
+                    if own_center is not None:
+                        tdr = nr - own_center[0]
+                        tdc = nc - own_center[1]
+                        if math.sqrt(tdr**2 + tdc**2) <= self.dump_radius:
+                            is_own_dump = True
+                    if is_own_dump:
+                        continue
+
                     occ = occupancy[nr, nc]
                     if occ == 3: # BOUNDARY is an automatic collision
                         if i < 3: # Only close boundaries trigger collision
@@ -356,6 +366,15 @@ class TruckAgent:
                 # Fallback to rule-based scanning if PointNet not present/loaded
                 for i in range(lookahead):
                     nr, nc = path[i]
+                    is_own_dump = False
+                    if own_center is not None:
+                        tdr = nr - own_center[0]
+                        tdc = nc - own_center[1]
+                        if math.sqrt(tdr**2 + tdc**2) <= self.dump_radius:
+                            is_own_dump = True
+                    if is_own_dump:
+                        continue
+
                     occ = occupancy[nr, nc]
                     # Piles are only a collision if they are close (within index 4)
                     if i < 4 and (occ == 4 or height[nr, nc] >= pile_threshold):
@@ -390,20 +409,23 @@ class TruckAgent:
                 t_cell = t.get("cell")
                 if t_cell:
                     _, tc = t_cell
-                    limit = 25 if tc > 10 else 5
+                    limit = 6 if tc > 10 else 4
                     path_cells = [tuple(c) for c in t.get("path", [])]
                     for cell in path_cells[:limit]:
                         if cell != self.cell and cell != target:
                             other_truck_paths.add(cell)
 
-        own_center = self.target if self.state == "EXITING" else None
         eff_safety_margin = 0 if deadlock_escape else self.safety_margin
-        new_path = _bfs_path(self.cell, target, height, occupancy, rows, cols,
-                             reserved_by, self.id, other_trucks=other_truck_cells,
-                             pile_threshold=pile_threshold, allow_lane=True,
-                             own_dump_center=own_center, dump_radius=self.dump_radius,
-                             safety_margin=eff_safety_margin,
-                             other_truck_paths=other_truck_paths)
+        new_path = None
+        for sm in range(eff_safety_margin, -1, -1):
+            new_path = _bfs_path(self.cell, target, height, occupancy, rows, cols,
+                                 reserved_by, self.id, other_trucks=other_truck_cells,
+                                 pile_threshold=pile_threshold, allow_lane=True,
+                                 own_dump_center=own_center, dump_radius=self.dump_radius,
+                                 safety_margin=sm,
+                                 other_truck_paths=other_truck_paths)
+            if new_path is not None:
+                break
 
         if new_path is not None:
             print(f"  [{self.id}] PileNet found alternate route!")
@@ -460,20 +482,50 @@ class TruckAgent:
             # Check if this other truck has priority over us
             if has_priority(ostate, self.state, oid, self.id):
                 # Other truck has priority! Check if its position or path conflicts with our path.
-                
+                opath = [tuple(c) for c in t.get("path", [])]
+
                 # 1. Check if other truck's current cell is close to our path
-                for pr, pc in active_path:
-                    # If other truck is within 6 cells of any cell in our path
+                for idx_self, (pr, pc) in enumerate(active_path):
                     if math.sqrt((pr - otr)**2 + (pc - otc)**2) <= 6.0:
+                        if opath:
+                            # Estimate direction of travel for both trucks
+                            dir_other = (opath[0][0] - otr, opath[0][1] - otc)
+                            next_idx = min(len(active_path) - 1, idx_self + 1)
+                            dir_self = (active_path[next_idx][0] - pr, active_path[next_idx][1] - pc)
+                            dot = dir_self[0] * dir_other[0] + dir_self[1] * dir_other[1]
+                            if dot > 0:
+                                # Moving in the same direction, other truck is ahead and moving away.
+                                # No need to yield, spacing checks will keep them separated.
+                                continue
                         return True
 
                 # 2. Check if other truck's planned path overlaps/conflicts with our path
-                opath = [tuple(c) for c in t.get("path", [])]
-                for opr, opc in opath:
-                    for pr, pc in active_path:
-                        # If their path cells are close to our path cells
+                for idx_self, (pr, pc) in enumerate(active_path):
+                    for idx_other, (opr, opc) in enumerate(opath):
                         if math.sqrt((pr - opr)**2 + (pc - opc)**2) <= 4.0:
-                            return True
+                            # Estimate direction of travel at overlap cell
+                            dir_self = (0, 0)
+                            if idx_self < len(active_path) - 1:
+                                dir_self = (active_path[idx_self+1][0] - pr, active_path[idx_self+1][1] - pc)
+                            elif idx_self > 0:
+                                dir_self = (pr - active_path[idx_self-1][0], pc - active_path[idx_self-1][1])
+
+                            dir_other = (0, 0)
+                            if idx_other < len(opath) - 1:
+                                dir_other = (opath[idx_other+1][0] - opr, opath[idx_other+1][1] - opc)
+                            elif idx_other > 0:
+                                dir_other = (opr - opath[idx_other-1][0], opc - opath[idx_other-1][1])
+
+                            dot = dir_self[0] * dir_other[0] + dir_self[1] * dir_other[1]
+
+                            if dot > 0:
+                                # Same direction: only yield if we are behind and very close
+                                if idx_self >= idx_other and idx_self - idx_other <= 3:
+                                    return True
+                            else:
+                                # Opposite/perpendicular direction: yield if we reach after or near the same time
+                                if idx_self >= idx_other - 3:
+                                    return True
 
         return False
 
@@ -632,6 +684,28 @@ class TruckAgent:
             # Traffic coordination: check path conflicts (ignored if blocked to resolve deadlocks)
             snapshot = self._get_snapshot()
             if snapshot and self.blocked_steps < 10 and self._has_path_conflict(snapshot):
+                # Try to back up to clear conflict
+                next_cell = self.approach_path[0]
+                dir_forward = (next_cell[0] - self.cell[0], next_cell[1] - self.cell[1])
+                backward_cell = (self.cell[0] - dir_forward[0], self.cell[1] - dir_forward[1])
+                
+                rows = snapshot["rows"]
+                cols = snapshot["cols"]
+                import numpy as np
+                occupancy = np.array(snapshot["occupancy"]).reshape(rows, cols)
+                height = np.array(snapshot["height"]).reshape(rows, cols)
+                
+                br, bc = backward_cell
+                if 0 <= br < rows and 0 <= bc < cols and occupancy[br, bc] in (0, 7, 5, 6) and height[br, bc] < 0.1:
+                    if self._is_move_safe(backward_cell, snapshot):
+                        prev = self.cell
+                        self.approach_path.insert(0, prev)
+                        self.cell = backward_cell
+                        self.prev_cell = prev
+                        self._report_position(prev)
+                        print(f"  [{self.id}] Traffic Yield: Backing up to {self.cell} to clear path conflict.")
+                        return
+                
                 print(f"  [{self.id}] Traffic Yield: Waiting because of path conflict with higher-priority truck.")
                 return
 
@@ -692,6 +766,28 @@ class TruckAgent:
             # Traffic coordination: check path conflicts (ignored if blocked to resolve deadlocks)
             snapshot = self._get_snapshot()
             if snapshot and self.blocked_steps < 10 and self._has_path_conflict(snapshot):
+                # Try to back up to clear conflict
+                next_cell = self.exit_path[0]
+                dir_forward = (next_cell[0] - self.cell[0], next_cell[1] - self.cell[1])
+                backward_cell = (self.cell[0] - dir_forward[0], self.cell[1] - dir_forward[1])
+                
+                rows = snapshot["rows"]
+                cols = snapshot["cols"]
+                import numpy as np
+                occupancy = np.array(snapshot["occupancy"]).reshape(rows, cols)
+                height = np.array(snapshot["height"]).reshape(rows, cols)
+                
+                br, bc = backward_cell
+                if 0 <= br < rows and 0 <= bc < cols and occupancy[br, bc] in (0, 7, 5, 6) and height[br, bc] < 0.1:
+                    if self._is_move_safe(backward_cell, snapshot):
+                        prev = self.cell
+                        self.exit_path.insert(0, prev)
+                        self.cell = backward_cell
+                        self.prev_cell = prev
+                        self._report_position(prev)
+                        print(f"  [{self.id}] Traffic Yield: Backing up to {self.cell} to clear path conflict.")
+                        return
+                
                 print(f"  [{self.id}] Traffic Yield: Waiting because of path conflict with higher-priority truck.")
                 return
 
@@ -787,7 +883,7 @@ class TruckAgent:
                     t_cell = t.get("cell")
                     if t_cell:
                         _, tc = t_cell
-                        limit = 25 if tc > 10 else 5
+                        limit = 6 if tc > 10 else 4
                         path_cells = [tuple(c) for c in t.get("path", [])]
                         for cell in path_cells[:limit]:
                             if cell != self.cell and cell != self.exit_target:
@@ -832,19 +928,9 @@ class TruckAgent:
                     straight_path.append((self.cell[0] + dr * step, self.cell[1] + dc * step))
                 start_cell = straight_path[-1]
 
-            path = _bfs_path(start_cell, self.exit_target,
-                             height, occupancy, rows, cols,
-                             reserved_by=reserved_by_exit,
-                             truck_id=self.id,
-                             pile_threshold=2.0,
-                             allow_lane=True,
-                             own_dump_center=self.target,
-                             dump_radius=self.dump_radius,
-                             safety_margin=self.safety_margin,
-                             other_truck_paths=other_truck_paths)
-            if path is None:
-                # Fallback to direct BFS from current cell if path from straight_end is blocked
-                path = _bfs_path(self.cell, self.exit_target,
+            path = None
+            for sm in range(self.safety_margin, -1, -1):
+                path = _bfs_path(start_cell, self.exit_target,
                                  height, occupancy, rows, cols,
                                  reserved_by=reserved_by_exit,
                                  truck_id=self.id,
@@ -852,8 +938,26 @@ class TruckAgent:
                                  allow_lane=True,
                                  own_dump_center=self.target,
                                  dump_radius=self.dump_radius,
-                                 safety_margin=self.safety_margin,
+                                 safety_margin=sm,
                                  other_truck_paths=other_truck_paths)
+                if path is not None:
+                    break
+
+            if path is None:
+                # Fallback to direct BFS from current cell if path from straight_end is blocked
+                for sm in range(self.safety_margin, -1, -1):
+                    path = _bfs_path(self.cell, self.exit_target,
+                                     height, occupancy, rows, cols,
+                                     reserved_by=reserved_by_exit,
+                                     truck_id=self.id,
+                                     pile_threshold=2.0,
+                                     allow_lane=True,
+                                     own_dump_center=self.target,
+                                     dump_radius=self.dump_radius,
+                                     safety_margin=sm,
+                                     other_truck_paths=other_truck_paths)
+                    if path is not None:
+                        break
                 if path is None:
                     print(f"  [{self.id}] Trapped! Unable to find exit route.")
                     self.exit_path = []
