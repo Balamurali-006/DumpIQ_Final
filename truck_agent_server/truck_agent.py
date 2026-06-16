@@ -23,6 +23,7 @@ import requests
 from typing import Optional, Tuple, List
 
 from spotiq import assign_target
+from hybrid_a_star import hybrid_a_star
 
 DUMPMAP_URL = "http://localhost:8000"
 
@@ -46,8 +47,13 @@ class TruckAgent:
         self.dump_radius     = sim_cfg.get("dump_radius_cells", 3)
 
         # Grid params
-        cell_size           = config["grid"]["cell_size"]
-        self.safety_margin  = max(1, int(math.ceil(self.width_m / (2.0 * cell_size))))
+# --- Revised safety‑margin calculation ---
+        cell_size = config["grid"]["cell_size"]
+        # Use a larger divisor (3 × cell_size) → smaller margin.
+        # Clamp to a max of 3 cells, min of 1 cell.
+        # margin = min(3, max(1, ceil(width_m / (3 * cell_size))))
+        raw_margin = math.ceil(self.width_m / (3.0 * cell_size))
+        self.safety_margin = max(1, min(3, int(raw_margin)))
         hr_cfg              = config["dump_polygon"].get("haul_road", {"start": [0, 10]})
         sx, sy              = hr_cfg["start"]
         spawn_row           = int(sy / cell_size)
@@ -195,6 +201,9 @@ class TruckAgent:
         """
         if not path:
             return path
+        # APPROACHING trucks go on their path and do not change it
+        if self.state == "APPROACHING":
+            return path
         if snapshot is None:
             snapshot = self._get_snapshot()
         if not snapshot:
@@ -206,6 +215,15 @@ class TruckAgent:
         occupancy = np.array(snapshot["occupancy"], dtype=np.int8).reshape(rows, cols)
         height    = np.array(snapshot["height"],    dtype=np.float32).reshape(rows, cols)
         own_center = self.target
+
+        def is_cell_own_dump(r, c):
+            if self.target is None:
+                return False
+            tdr = r - self.target[0]
+            tdc = c - self.target[1]
+            # Use dump_radius + safety_margin to account for pile height bleed
+            # beyond the mathematical dump radius
+            return math.hypot(tdr, tdc) <= self.dump_radius + self.safety_margin
 
         # Build other truck positions and expand to their physical bounding boxes
         other_truck_cells = set()
@@ -256,13 +274,9 @@ class TruckAgent:
         for i in range(min(4, len(path))):
             pr, pc = path[i]
             p_occ = occupancy[pr, pc]
-            is_own_dump = False
-            if own_center is not None:
-                tdr = pr - own_center[0]
-                tdc = pc - own_center[1]
-                if math.sqrt(tdr**2 + tdc**2) <= self.dump_radius:
-                    is_own_dump = True
-            
+
+            is_own_dump = is_cell_own_dump(pr, pc)
+
             if not is_own_dump and p_occ not in (LANE, HAUL_ROAD, EXIT_ROAD):
                 for dr in range(-self.safety_margin, self.safety_margin + 1):
                     for dc in range(-self.safety_margin, self.safety_margin + 1):
@@ -270,13 +284,7 @@ class TruckAgent:
                             continue
                         r, c = pr + dr, pc + dc
                         if 0 <= r < rows and 0 <= c < cols:
-                            is_nb_own_dump = False
-                            if own_center is not None:
-                                ndr = r - own_center[0]
-                                ndc = c - own_center[1]
-                                if math.sqrt(ndr**2 + ndc**2) <= self.dump_radius:
-                                    is_nb_own_dump = True
-                            if not is_nb_own_dump:
+                            if not is_cell_own_dump(r, c):
                                 if occupancy[r, c] == 4 or height[r, c] >= 0.1:
                                     collision = True
                                     print(f"  [{self.id}] Lookahead Scan: Safety margin violation at ({pr}, {pc}) from pile at ({r}, {c})")
@@ -291,15 +299,8 @@ class TruckAgent:
                 import torch
                 for i in range(lookahead):
                     nr, nc = path[i]
-                    is_own_dump = False
-                    if own_center is not None:
-                        tdr = nr - own_center[0]
-                        tdc = nc - own_center[1]
-                        if math.sqrt(tdr**2 + tdc**2) <= self.dump_radius:
-                            is_own_dump = True
-                    if is_own_dump:
+                    if is_cell_own_dump(nr, nc):
                         continue
-
                     occ = occupancy[nr, nc]
                     if occ == 3: # BOUNDARY is an automatic collision
                         if i < 3: # Only close boundaries trigger collision
@@ -364,17 +365,10 @@ class TruckAgent:
                         break
             else:
                 # Fallback to rule-based scanning if PointNet not present/loaded
-                for i in range(lookahead):
+                 for i in range(lookahead):
                     nr, nc = path[i]
-                    is_own_dump = False
-                    if own_center is not None:
-                        tdr = nr - own_center[0]
-                        tdc = nc - own_center[1]
-                        if math.sqrt(tdr**2 + tdc**2) <= self.dump_radius:
-                            is_own_dump = True
-                    if is_own_dump:
+                    if is_cell_own_dump(nr, nc):
                         continue
-
                     occ = occupancy[nr, nc]
                     # Piles are only a collision if they are close (within index 4)
                     if i < 4 and (occ == 4 or height[nr, nc] >= pile_threshold):
@@ -395,6 +389,8 @@ class TruckAgent:
             return None
 
         print(f"  [{self.id}] PileNet detected obstacle! Recalculating...")
+        # Attempt a vehicle‑aware replanning using Hybrid A*
+        # If Hybrid A* fails (returns empty), fall back to the classic BFS implementation.
         from spotiq import _bfs_path
         reserved_by = {
             (e[0], e[1]): e[2]
@@ -416,16 +412,26 @@ class TruckAgent:
                             other_truck_paths.add(cell)
 
         eff_safety_margin = 0 if deadlock_escape else self.safety_margin
+        # First try Hybrid A* which respects the truck's turning radius.
+        hybrid_path = hybrid_a_star(self.cell, target, occupancy.tolist(), self.turning_radius, safety_margin=eff_safety_margin)
         new_path = None
-        for sm in range(eff_safety_margin, -1, -1):
-            new_path = _bfs_path(self.cell, target, height, occupancy, rows, cols,
-                                 reserved_by, self.id, other_trucks=other_truck_cells,
-                                 pile_threshold=pile_threshold, allow_lane=True,
-                                 own_dump_center=own_center, dump_radius=self.dump_radius,
-                                 safety_margin=sm,
-                                 other_truck_paths=other_truck_paths)
-            if new_path is not None:
-                break
+        if hybrid_path:
+            # Hybrid A* returns a list of (row, col) cells; ensure it respects reservations.
+            # Simple check: discard if any cell is reserved by another truck.
+            if not any(reserved_by.get(cell) not in (None, self.id) for cell in hybrid_path):
+                new_path = hybrid_path
+
+        if new_path is None:
+            # Fallback to BFS if Hybrid A* could not find a feasible path.
+            for sm in range(eff_safety_margin, -1, -1):
+                new_path = _bfs_path(self.cell, target, height, occupancy, rows, cols,
+                                     reserved_by, self.id, other_trucks=other_truck_cells,
+                                     pile_threshold=pile_threshold, allow_lane=True,
+                                     own_dump_center=own_center, dump_radius=self.dump_radius,
+                                     safety_margin=sm,
+                                     other_truck_paths=other_truck_paths)
+                if new_path is not None:
+                    break
 
         if new_path is not None:
             print(f"  [{self.id}] PileNet found alternate route!")
@@ -449,10 +455,10 @@ class TruckAgent:
         if not active_path:
             return False
 
-        # Priorities: EXITING > DUMPING > APPROACHING > HAUL_ROAD
+        # Priorities: APPROACHING > DUMPING > EXITING > HAUL_ROAD
         # For the same state, higher truck ID has priority (T01 > T02 > T03)
         def has_priority(my_state, other_state, my_id, other_id):
-            state_priority = {"EXITING": 3, "DUMPING": 2, "APPROACHING": 1, "HAUL_ROAD": 0}
+            state_priority = {"APPROACHING": 3, "DUMPING": 2, "EXITING": 1, "HAUL_ROAD": 0}
             p1 = state_priority.get(my_state, 0)
             p2 = state_priority.get(other_state, 0)
             if p1 != p2:
@@ -560,6 +566,14 @@ class TruckAgent:
             ox, oy = (oc + 0.5) * cs, (orr + 0.5) * cs
 
             other_cfg    = next((tc for tc in self.config["trucks"] if tc["id"] == tid), {})
+
+            # If both trucks are EXITING, use relaxed proximity check (they are
+            # heading in the same direction and should queue up, not deadlock)
+            if self.state == "EXITING" and other_state == "EXITING":
+                # Only block if next_cell is within 2 cells of the other truck
+                if abs(nr - orr) <= 2 and abs(nc - oc) <= 2:
+                    return False
+                continue
 
             # If both trucks are inside the polygon (10 < col < 45), check physical footprint overlap
             if 10 < cc < 45 and 10 < oc < 45:
@@ -865,6 +879,7 @@ class TruckAgent:
         snapshot = self._get_snapshot()
         if snapshot:
             from spotiq import _bfs_path
+            from hybrid_a_star import hybrid_a_star
             import numpy as np
             rows = snapshot["rows"]
             cols = snapshot["cols"]
@@ -874,8 +889,6 @@ class TruckAgent:
                 (e[0], e[1]): e[2]
                 for e in snapshot.get("reservations", [])
             }
-
-            # Build other truck paths to avoid cutting in front of them
             other_truck_paths = set()
             for t in snapshot.get("trucks", []):
                 tid = t.get("id")
@@ -907,7 +920,7 @@ class TruckAgent:
                         if self.target is not None:
                             tdr = nr - self.target[0]
                             tdc = nc - self.target[1]
-                            if math.sqrt(tdr**2 + tdc**2) <= self.dump_radius:
+                            if math.sqrt(tdr**2 + tdc**2) <= self.dump_radius + self.safety_margin:
                                 is_own_dump = True
                         
                         occ = occupancy[nr, nc]
