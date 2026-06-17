@@ -144,12 +144,18 @@ def assign_target(truck_id: str,
         if tid != truck_id:
             t_cell = t.get("cell")
             if t_cell:
-                _, tc = t_cell
-                limit = 6 if tc > 10 else 4
                 path_cells = [tuple(c) for c in t.get("path", [])]
-                for cell in path_cells[:limit]:
-                    if cell != truck_cell: # don't block our starting cell
-                        other_truck_paths.add(cell)
+                for cell in path_cells:
+                    # Avoid cells inside the active polygon to prevent path crossings,
+                    # but allow sharing road cells for queuing.
+                    if 10 < cell[1] < 45:
+                        if cell != truck_cell:
+                            other_truck_paths.add(cell)
+                    else:
+                        idx = path_cells.index(cell)
+                        if idx < 3:
+                            if cell != truck_cell:
+                                other_truck_paths.add(cell)
 
     # Entry danger zone radius (in cells)
     ENTRY_DANGER_RADIUS = 15

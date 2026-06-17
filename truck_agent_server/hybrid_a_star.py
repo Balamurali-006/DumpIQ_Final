@@ -88,6 +88,18 @@ def hybrid_a_star(
     # Initial orientation – we do not know heading, assume 0 (facing east).
     start_theta = 0.0
 
+    # Pre-calculate blocked cells with safety margin expansion
+    blocked_cells = set()
+    for r in range(rows):
+        for c in range(cols):
+            occ = occupancy[r][c]
+            if occ in (1, 3, 4):
+                for mr in range(-safety_margin, safety_margin + 1):
+                    for mc in range(-safety_margin, safety_margin + 1):
+                        rr, cc = r + mr, c + mc
+                        if 0 <= rr < rows and 0 <= cc < cols:
+                            blocked_cells.add((rr, cc))
+
     open_set = []
     start_node = Node(start[0], start[1], start_theta, 0.0, _heuristic(start, goal))
     heapq.heappush(open_set, start_node)
@@ -123,19 +135,8 @@ def hybrid_a_star(
             # Bounds check
             if not (0 <= nr < rows and 0 <= nc < cols):
                 continue
-            # Obstacle check with safety margin
-            blocked = False
-            for mr in range(-safety_margin, safety_margin + 1):
-                for mc in range(-safety_margin, safety_margin + 1):
-                    rr = nr + mr
-                    cc = nc + mc
-                    if 0 <= rr < rows and 0 <= cc < cols:
-                        if occupancy[rr][cc] != 0:
-                            blocked = True
-                            break
-                if blocked:
-                    break
-            if blocked:
+            # Obstacle check using pre-calculated set
+            if (nr, nc) in blocked_cells:
                 continue
 
             # Enforce turning radius – crude check: number of consecutive

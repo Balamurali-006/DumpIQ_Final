@@ -201,9 +201,6 @@ class TruckAgent:
         """
         if not path:
             return path
-        # APPROACHING trucks go on their path and do not change it
-        if self.state == "APPROACHING":
-            return path
         if snapshot is None:
             snapshot = self._get_snapshot()
         if not snapshot:
@@ -247,6 +244,26 @@ class TruckAgent:
                             other_truck_cells.add((tr + dr, tc + dc))
                 else:
                     other_truck_cells.add((tr, tc))
+
+        # Build other truck paths to avoid cutting in front of them
+        other_truck_paths = set()
+        for t in snapshot.get("trucks", []):
+            tid = t.get("id")
+            if tid != self.id:
+                t_cell = t.get("cell")
+                if t_cell:
+                    path_cells = [tuple(c) for c in t.get("path", [])]
+                    for cell in path_cells:
+                        # Avoid cells inside the active polygon to prevent path crossings,
+                        # but allow sharing road cells for queuing.
+                        if 10 < cell[1] < 45:
+                            if cell != self.cell and cell != target:
+                                other_truck_paths.add(cell)
+                        else:
+                            idx = path_cells.index(cell)
+                            if idx < 3:
+                                if cell != self.cell and cell != target:
+                                    other_truck_paths.add(cell)
 
         # Determine the safe distance in cells based on truck sizes to prevent collision
         # We want a safety buffer of at least 8.0 meters (4 cells) between their bumpers.
@@ -301,6 +318,10 @@ class TruckAgent:
                     nr, nc = path[i]
                     if is_cell_own_dump(nr, nc):
                         continue
+                    if (nr, nc) in other_truck_paths:
+                        collision = True
+                        print(f"  [{self.id}] Path Scan: Intersecting other truck's path at ({nr}, {nc})")
+                        break
                     occ = occupancy[nr, nc]
                     if occ == 3: # BOUNDARY is an automatic collision
                         if i < 3: # Only close boundaries trigger collision
@@ -369,6 +390,10 @@ class TruckAgent:
                     nr, nc = path[i]
                     if is_cell_own_dump(nr, nc):
                         continue
+                    if (nr, nc) in other_truck_paths:
+                        collision = True
+                        print(f"  [{self.id}] Path Scan: Intersecting other truck's path at ({nr}, {nc})")
+                        break
                     occ = occupancy[nr, nc]
                     # Piles are only a collision if they are close (within index 4)
                     if i < 4 and (occ == 4 or height[nr, nc] >= pile_threshold):
@@ -397,28 +422,41 @@ class TruckAgent:
             for e in snapshot.get("reservations", [])
         }
 
-        # Build other truck paths to avoid cutting in front of them
-        other_truck_paths = set()
-        for t in snapshot.get("trucks", []):
-            tid = t.get("id")
-            if tid != self.id:
-                t_cell = t.get("cell")
-                if t_cell:
-                    _, tc = t_cell
-                    limit = 6 if tc > 10 else 4
-                    path_cells = [tuple(c) for c in t.get("path", [])]
-                    for cell in path_cells[:limit]:
-                        if cell != self.cell and cell != target:
-                            other_truck_paths.add(cell)
-
         eff_safety_margin = 0 if deadlock_escape else self.safety_margin
+
+        # Prepare a modified occupancy grid for Hybrid A* that includes other trucks and their paths
+        grid_for_hybrid = occupancy.copy()
+        for r, c in other_truck_cells:
+            if 0 <= r < rows and 0 <= c < cols:
+                grid_for_hybrid[r, c] = 1
+        for r, c in other_truck_paths:
+            if 0 <= r < rows and 0 <= c < cols:
+                grid_for_hybrid[r, c] = 1
+        for r in range(rows):
+            for c in range(cols):
+                if height[r, c] >= pile_threshold:
+                    if not is_cell_own_dump(r, c):
+                        grid_for_hybrid[r, c] = 4
+
         # First try Hybrid A* which respects the truck's turning radius.
-        hybrid_path = hybrid_a_star(self.cell, target, occupancy.tolist(), self.turning_radius, safety_margin=eff_safety_margin)
+        hybrid_path = hybrid_a_star(self.cell, target, grid_for_hybrid.tolist(), self.turning_radius, safety_margin=eff_safety_margin)
         new_path = None
         if hybrid_path:
-            # Hybrid A* returns a list of (row, col) cells; ensure it respects reservations.
-            # Simple check: discard if any cell is reserved by another truck.
-            if not any(reserved_by.get(cell) not in (None, self.id) for cell in hybrid_path):
+            # Hybrid A* returns a list of (row, col) cells; ensure it respects reservations, positions, and paths of other trucks.
+            valid = True
+            for cell in hybrid_path:
+                if cell == self.cell:
+                    continue
+                if reserved_by.get(cell) not in (None, self.id):
+                    valid = False
+                    break
+                if cell in other_truck_cells:
+                    valid = False
+                    break
+                if cell in other_truck_paths:
+                    valid = False
+                    break
+            if valid:
                 new_path = hybrid_path
 
         if new_path is None:
@@ -632,13 +670,6 @@ class TruckAgent:
 
         # ── HAUL_ROAD: check PileNet, query map, assign non-colliding spot, route directly ──
         if self.state == "HAUL_ROAD":
-            # 1. Print PileNet check status
-            self.pilenet_model_present = self._check_pilenet_model()
-            if self.pilenet_model_present:
-                print(f"  [{self.id}] PileNet model check: PRESENT")
-            else:
-                print(f"  [{self.id}] PileNet model check: NOT PRESENT (using fallback rule-based scanning)")
-
             # 2. Get snapshot
             snapshot = self._get_snapshot()
             if snapshot is None:
@@ -889,18 +920,40 @@ class TruckAgent:
                 (e[0], e[1]): e[2]
                 for e in snapshot.get("reservations", [])
             }
+            # Build other truck positions and paths
+            other_truck_cells = set()
             other_truck_paths = set()
+            cell_size = snapshot.get("cell_size", 2.0)
             for t in snapshot.get("trucks", []):
                 tid = t.get("id")
                 if tid != self.id:
                     t_cell = t.get("cell")
                     if t_cell:
-                        _, tc = t_cell
-                        limit = 6 if tc > 10 else 4
+                        tr, tc = t_cell
+                        # Footprint expansion inside the polygon
+                        if 10 < tc < 45:
+                            t_len = t.get("length_m", 12.0)
+                            t_wid = t.get("width_m", 8.0)
+                            half_len = int(math.ceil(t_len / 2.0 / cell_size))
+                            half_wid = int(math.ceil(t_wid / 2.0 / cell_size))
+                            for dr in range(-half_len, half_len + 1):
+                                for dc in range(-half_wid, half_wid + 1):
+                                    other_truck_cells.add((tr + dr, tc + dc))
+                        else:
+                            other_truck_cells.add((tr, tc))
+
                         path_cells = [tuple(c) for c in t.get("path", [])]
-                        for cell in path_cells[:limit]:
-                            if cell != self.cell and cell != self.exit_target:
-                                other_truck_paths.add(cell)
+                        for cell in path_cells:
+                            # Avoid cells inside the active polygon to prevent path crossings,
+                            # but allow sharing road cells for queuing.
+                            if 10 < cell[1] < 45:
+                                if cell != self.cell and cell != self.exit_target:
+                                    other_truck_paths.add(cell)
+                            else:
+                                idx = path_cells.index(cell)
+                                if idx < 3:
+                                    if cell != self.cell and cell != self.exit_target:
+                                        other_truck_paths.add(cell)
 
             # Enforce turning radius by driving straight forward first
             cell_size = snapshot.get("cell_size", 2.0)
@@ -947,6 +1000,7 @@ class TruckAgent:
                                  height, occupancy, rows, cols,
                                  reserved_by=reserved_by_exit,
                                  truck_id=self.id,
+                                 other_trucks=other_truck_cells,
                                  pile_threshold=2.0,
                                  allow_lane=True,
                                  own_dump_center=self.target,
@@ -963,6 +1017,7 @@ class TruckAgent:
                                      height, occupancy, rows, cols,
                                      reserved_by=reserved_by_exit,
                                      truck_id=self.id,
+                                     other_trucks=other_truck_cells,
                                      pile_threshold=2.0,
                                      allow_lane=True,
                                      own_dump_center=self.target,
