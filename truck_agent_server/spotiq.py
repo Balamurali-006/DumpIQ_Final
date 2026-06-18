@@ -97,10 +97,16 @@ def assign_target(truck_id: str,
     max_height  = sz_cfg.get("max_pile_height",     18.0)
     max_slope   = sz_cfg.get("max_slope_degrees",   25.0)
 
-    # Entry cell: use lane_entry_cell (first interior cell) from snapshot.
+    # Entry cell: use the actual physical entrance where the haul road ends.
     # We must NOT use polygon vertex[0] — that sits on HAUL_ROAD and is
     # excluded from the free-cell set, breaking connectivity checks.
-    entry_cell = lane_entry_cell
+    haul_road = snapshot.get("haul_road")
+    if haul_road and "end" in haul_road:
+        hx, hy = haul_road["end"]
+        actual_entry = (int(hy / cell_size), int(hx / cell_size))
+    else:
+        actual_entry = (5, 10)
+    entry_cell = actual_entry
     # Safety fallback: if lane_entry_cell is on a blocked tile, step one cell
     # deeper into the polygon along row direction.
     er0, ec0 = entry_cell

@@ -292,6 +292,8 @@ class TruckAgent:
                 max_safe_cells = c_safe
 
         collision = False
+        if self.blocked_steps >= 10:
+            collision = True
         lookahead = min(max_safe_cells, len(path))
 
         # Check safety margin of path cells against other piles
@@ -448,7 +450,10 @@ class TruckAgent:
             print(f"  [{self.id}] Obstacle detected on exit road. Waiting...")
             return None
 
-        print(f"  [{self.id}] PileNet detected obstacle! Recalculating...")
+        if self.blocked_steps >= 10:
+            print(f"  [{self.id}] Blocked for {self.blocked_steps} steps! Recalculating route to bypass block...")
+        else:
+            print(f"  [{self.id}] PileNet detected obstacle! Recalculating...")
         # Attempt a vehicle‑aware replanning using Hybrid A*
         # If Hybrid A* fails (returns empty), fall back to the classic BFS implementation.
         from spotiq import _bfs_path
@@ -510,7 +515,10 @@ class TruckAgent:
 
         if new_path is not None:
             print(f"  [{self.id}] PileNet found alternate route!")
-            return [tuple(c) for c in new_path]
+            path_list = [tuple(c) for c in new_path]
+            if path_list and path_list[0] == self.cell:
+                path_list.pop(0)
+            return path_list
         else:
             print(f"  [{self.id}] PileNet: No alternate route, waiting.")
             return None
@@ -650,13 +658,7 @@ class TruckAgent:
 
             other_cfg    = next((tc for tc in self.config["trucks"] if tc["id"] == tid), {})
 
-            # If both trucks are EXITING, use relaxed proximity check (they are
-            # heading in the same direction and should queue up, not deadlock)
-            if self.state == "EXITING" and other_state == "EXITING":
-                # Only block if next_cell is within 2 cells of the other truck
-                if abs(nr - orr) <= 2 and abs(nc - oc) <= 2:
-                    return False
-                continue
+
 
             # If both trucks are inside the polygon (10 < col < 45), check physical footprint overlap (with sum of half-lengths/widths)
             if 10 < cc < 45 and 10 < oc < 45:

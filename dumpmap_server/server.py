@@ -149,17 +149,15 @@ def get_trailing_limit(truck_id: str, road_segment: str) -> Optional[int]:
         other_r, other_c = other_cell
 
         if road_segment == "haul":
-            # Haul road cells have column <= 10
-            # Direction of travel is left-to-right (increasing columns)
             # Both self and other must be on haul road segment
-            if self_c <= 10 and other_c <= 10 and other_c > self_c:
-                ahead_trucks.append(other_truck)
+            if tuple(self_cell) in dumpmap.haul_road_cells and tuple(other_cell) in dumpmap.haul_road_cells:
+                if other_c > self_c:
+                    ahead_trucks.append(other_truck)
         elif road_segment == "exit":
-            # Exit road cells have column >= 45
-            # Direction of travel is left-to-right (increasing columns)
             # Both self and other must be on exit road segment
-            if self_c >= 45 and other_c >= 45 and other_c > self_c:
-                ahead_trucks.append(other_truck)
+            if tuple(self_cell) in dumpmap.exit_road_cells and tuple(other_cell) in dumpmap.exit_road_cells:
+                if other_c > self_c:
+                    ahead_trucks.append(other_truck)
 
     if not ahead_trucks:
         return None
