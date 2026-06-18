@@ -117,6 +117,75 @@ def _get_dump_cells(target_cell: tuple) -> list:
     return cells
 
 
+def get_trailing_limit(truck_id: str, road_segment: str) -> Optional[int]:
+    """
+    For a given truck on a given road segment (haul road: col <= 10, exit road: col >= 45),
+    find every other truck currently on that same road segment that is ahead of it in the direction of travel.
+    Among those, find the one whose rear bumper is closest to it (i.e. lead truck with minimum column).
+    Return the column at which this truck's own path must stop:
+    that lead truck's position, minus its own half-length, minus the following truck's half-length, minus the configured safety margin.
+    Return None if no truck ahead exists on that segment.
+    """
+    self_truck = truck_registry.get(truck_id)
+    if not self_truck:
+        return None
+    
+    self_cell = self_truck.get("cell")
+    if not self_cell or len(self_cell) != 2:
+        return None
+    self_r, self_c = self_cell
+
+    cell_size = CONFIG["grid"]["cell_size"]
+
+    # Filter other trucks on the same road segment
+    ahead_trucks = []
+    for other_id, other_truck in truck_registry.items():
+        if other_id == truck_id:
+            continue
+        
+        other_cell = other_truck.get("cell")
+        if not other_cell or len(other_cell) != 2:
+            continue
+        other_r, other_c = other_cell
+
+        if road_segment == "haul":
+            # Haul road cells have column <= 10
+            # Direction of travel is left-to-right (increasing columns)
+            # Both self and other must be on haul road segment
+            if self_c <= 10 and other_c <= 10 and other_c > self_c:
+                ahead_trucks.append(other_truck)
+        elif road_segment == "exit":
+            # Exit road cells have column >= 45
+            # Direction of travel is left-to-right (increasing columns)
+            # Both self and other must be on exit road segment
+            if self_c >= 45 and other_c >= 45 and other_c > self_c:
+                ahead_trucks.append(other_truck)
+
+    if not ahead_trucks:
+        return None
+
+    # Find the lead truck closest to us (i.e. the one with the smallest column index)
+    # Since direction of travel is increasing columns, the lead truck closest to us is the one with min column.
+    lead_truck = min(ahead_trucks, key=lambda t: t["cell"][1])
+    lead_c = lead_truck["cell"][1]
+
+    # Get dimensions
+    lead_len_m = lead_truck.get("length_m", 12.0)
+    self_len_m = self_truck.get("length_m", 12.0)
+    
+    half_len_lead = int(math.ceil(lead_len_m / 2.0 / cell_size))
+    half_len_self = int(math.ceil(self_len_m / 2.0 / cell_size))
+
+    # Calculate configured safety margin of self (following truck)
+    self_wid_m = self_truck.get("width_m", 8.0)
+    raw_margin = math.ceil(self_wid_m / (3.0 * cell_size))
+    self_safety_margin = max(1, min(3, int(raw_margin)))
+
+    # Compute trailing limit
+    limit_col = lead_c - half_len_lead - half_len_self - self_safety_margin
+    return limit_col
+
+
 def _build_browser_state() -> dict:
     """Build full state dict for browser + agents."""
     snap = dumpmap.to_snapshot()
@@ -126,6 +195,21 @@ def _build_browser_state() -> dict:
     snap["polygon_vertices"] = CONFIG["dump_polygon"]["vertices"]
     snap["haul_road"]       = CONFIG["dump_polygon"].get("haul_road")
     snap["exit_road"]       = CONFIG["dump_polygon"].get("exit_road")
+
+    # Calculate trailing limits for all active trucks
+    trailing_limits = {}
+    for tid, truck in truck_registry.items():
+        cell = truck.get("cell")
+        limit = None
+        if cell and len(cell) == 2:
+            r, c = cell
+            if c <= 10:
+                limit = get_trailing_limit(tid, "haul")
+            elif c >= 45:
+                limit = get_trailing_limit(tid, "exit")
+        trailing_limits[tid] = limit
+    snap["trailing_limits"] = trailing_limits
+
     return snap
 
 

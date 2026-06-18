@@ -206,6 +206,16 @@ class TruckAgent:
         if not snapshot:
             return path
 
+        trailing_limit = snapshot.get("trailing_limits", {}).get(self.id) if snapshot else None
+
+        # Fast-path waiting on road segments:
+        # If we are physically on a road segment and the first cell of our path exceeds trailing_limit, we stop and wait (no replanning)
+        if self.cell[1] <= 10 or self.cell[1] >= 45:
+            if trailing_limit is not None:
+                if path and path[0][1] > trailing_limit:
+                    print(f"  [{self.id}] Trailing limit block on road. Waiting...")
+                    return None
+
         import numpy as np
         rows = snapshot["rows"]
         cols = snapshot["cols"]
@@ -312,16 +322,45 @@ class TruckAgent:
                 break
 
         if not collision:
+            # First, check path intersection and footprint overlap with other trucks
+            for i in range(lookahead):
+                nr, nc = path[i]
+                if is_cell_own_dump(nr, nc):
+                    continue
+
+                if (nr, nc) in other_truck_paths:
+                    collision = True
+                    print(f"  [{self.id}] Path Scan: Intersecting other truck's path at ({nr}, {nc})")
+                    break
+
+                # Bounding footprint overlap check
+                half_len_self = int(math.ceil(self.length_m / 2.0 / cell_size))
+                half_wid_self = int(math.ceil(self.width_m / 2.0 / cell_size))
+                footprint_overlap = False
+                if 10 < nc < 45 and not deadlock_escape:
+                    for dr in range(-half_len_self, half_len_self + 1):
+                        for dc in range(-half_wid_self, half_wid_self + 1):
+                            if (nr + dr, nc + dc) in other_truck_cells:
+                                footprint_overlap = True
+                                break
+                        if footprint_overlap:
+                            break
+                else:
+                    if (nr, nc) in other_truck_cells:
+                        footprint_overlap = True
+
+                if footprint_overlap:
+                    collision = True
+                    print(f"  [{self.id}] Footprint Scan: Overlapping other truck's footprint at ({nr}, {nc})")
+                    break
+
+        if not collision:
             if self.pilenet_model is not None:
                 import torch
                 for i in range(lookahead):
                     nr, nc = path[i]
                     if is_cell_own_dump(nr, nc):
                         continue
-                    if (nr, nc) in other_truck_paths:
-                        collision = True
-                        print(f"  [{self.id}] Path Scan: Intersecting other truck's path at ({nr}, {nc})")
-                        break
                     occ = occupancy[nr, nc]
                     if occ == 3: # BOUNDARY is an automatic collision
                         if i < 3: # Only close boundaries trigger collision
@@ -390,17 +429,13 @@ class TruckAgent:
                     nr, nc = path[i]
                     if is_cell_own_dump(nr, nc):
                         continue
-                    if (nr, nc) in other_truck_paths:
-                        collision = True
-                        print(f"  [{self.id}] Path Scan: Intersecting other truck's path at ({nr}, {nc})")
-                        break
                     occ = occupancy[nr, nc]
                     # Piles are only a collision if they are close (within index 4)
                     if i < 4 and (occ == 4 or height[nr, nc] >= pile_threshold):
                         collision = True
                         break
-                    # Trucks or boundaries are a collision within full lookahead
-                    if occ in (1, 3) or (nr, nc) in other_truck_cells:
+                    # Boundaries are a collision within full lookahead
+                    if occ == 3:
                         collision = True
                         break
 
@@ -439,7 +474,8 @@ class TruckAgent:
                         grid_for_hybrid[r, c] = 4
 
         # First try Hybrid A* which respects the truck's turning radius.
-        hybrid_path = hybrid_a_star(self.cell, target, grid_for_hybrid.tolist(), self.turning_radius, safety_margin=eff_safety_margin)
+        hybrid_path = hybrid_a_star(self.cell, target, grid_for_hybrid.tolist(), self.turning_radius,
+                                    safety_margin=eff_safety_margin, trailing_limit=trailing_limit)
         new_path = None
         if hybrid_path:
             # Hybrid A* returns a list of (row, col) cells; ensure it respects reservations, positions, and paths of other trucks.
@@ -467,7 +503,8 @@ class TruckAgent:
                                      pile_threshold=pile_threshold, allow_lane=True,
                                      own_dump_center=own_center, dump_radius=self.dump_radius,
                                      safety_margin=sm,
-                                     other_truck_paths=other_truck_paths)
+                                     other_truck_paths=other_truck_paths,
+                                     trailing_limit=trailing_limit)
                 if new_path is not None:
                     break
 
@@ -587,6 +624,14 @@ class TruckAgent:
         cr, cc = self.cell
         cx, cy = (cc + 0.5) * cs, (cr + 0.5) * cs
 
+        # Trailing limit check on road segments:
+        if cc <= 10 or cc >= 45:
+            trailing_limit = snapshot.get("trailing_limits", {}).get(self.id)
+            if trailing_limit is not None:
+                # Safe if and only if next_cell does not cross trailing_limit (column > trailing_limit is unsafe)
+                return nc <= trailing_limit
+            return True
+
         for t in snapshot.get("trucks", []):
             tid = t.get("id")
             if tid == self.id:
@@ -613,7 +658,7 @@ class TruckAgent:
                     return False
                 continue
 
-            # If both trucks are inside the polygon (10 < col < 45), check physical footprint overlap
+            # If both trucks are inside the polygon (10 < col < 45), check physical footprint overlap (with sum of half-lengths/widths)
             if 10 < cc < 45 and 10 < oc < 45:
                 # If deadlock escape, skip expanded footprint check and only check center cell proximity
                 if self.blocked_steps >= 10:
@@ -621,17 +666,22 @@ class TruckAgent:
                         return False
                     continue
 
+                half_len_self = int(math.ceil(self.length_m / 2.0 / cs))
+                half_wid_self = int(math.ceil(self.width_m / 2.0 / cs))
+
                 other_length = other_cfg.get("length_m", 12.0)
                 other_width  = other_cfg.get("width_m", 8.0)
-                half_len = int(math.ceil(other_length / 2.0 / cs))
-                half_wid = int(math.ceil(other_width / 2.0 / cs))
+                half_len_other = int(math.ceil(other_length / 2.0 / cs))
+                half_wid_other = int(math.ceil(other_width / 2.0 / cs))
                 
-                # Check if next_cell is inside the other truck's bounding footprint (with 1 cell safety cushion)
-                if abs(nr - orr) <= half_len + 1 and abs(nc - oc) <= half_wid + 1:
+                # Check if the footprints of the two trucks (with a 1-cell safety cushion) overlap
+                max_r_diff = half_len_self + half_len_other + 1
+                max_c_diff = half_wid_self + half_wid_other + 1
+                if abs(nr - orr) <= max_r_diff and abs(nc - oc) <= max_c_diff:
                     return False
                 continue
 
-            # Standard queue distance safety on haul/exit roads
+            # Standard queue distance safety on haul/exit roads (fallback if not both in polygon or on road segments together)
             other_length = other_cfg.get("length_m", 12.0)
             safe_dist    = (self.length_m + other_length) / 2.0 + 3.0
 
@@ -920,6 +970,8 @@ class TruckAgent:
                 (e[0], e[1]): e[2]
                 for e in snapshot.get("reservations", [])
             }
+            trailing_limit = snapshot.get("trailing_limits", {}).get(self.id)
+            
             # Build other truck positions and paths
             other_truck_cells = set()
             other_truck_paths = set()
@@ -1006,7 +1058,8 @@ class TruckAgent:
                                  own_dump_center=self.target,
                                  dump_radius=self.dump_radius,
                                  safety_margin=sm,
-                                 other_truck_paths=other_truck_paths)
+                                 other_truck_paths=other_truck_paths,
+                                 trailing_limit=trailing_limit)
                 if path is not None:
                     break
 
@@ -1023,7 +1076,8 @@ class TruckAgent:
                                      own_dump_center=self.target,
                                      dump_radius=self.dump_radius,
                                      safety_margin=sm,
-                                     other_truck_paths=other_truck_paths)
+                                     other_truck_paths=other_truck_paths,
+                                     trailing_limit=trailing_limit)
                     if path is not None:
                         break
                 if path is None:

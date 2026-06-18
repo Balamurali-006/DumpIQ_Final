@@ -10,7 +10,6 @@ import { ReservationZones } from "./ReservationZones";
 import { DumpMarkers } from "./DumpMarkers";
 import { SafeZoneOverlay } from "./SafeZoneOverlay";
 import { PolygonBoundary } from "./PolygonBoundary";
-import { EntryGate } from "./EntryGate";
 
 export function Scene3D({ state }) {
   if (!state) {
@@ -119,13 +118,6 @@ export function Scene3D({ state }) {
           cols={cols}
         />
 
-        <EntryGate
-          laneEntryCell={laneEntryCell}
-          laneFarEndCell={laneFarEndCell}
-          cellSize={cellSize}
-          heightGrid={height}
-          cols={cols}
-        />
 
         {/* Orbit Controls with grid center as target */}
         <OrbitControls

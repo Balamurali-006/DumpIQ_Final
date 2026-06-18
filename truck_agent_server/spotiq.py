@@ -46,6 +46,7 @@ def assign_target(truck_id: str,
     rows      = snapshot["rows"]
     cols      = snapshot["cols"]
     cell_size = snapshot["cell_size"]
+    trailing_limit = snapshot.get("trailing_limits", {}).get(truck_id)
 
     height    = np.array(snapshot["height"],    dtype=np.float32).reshape(rows, cols)
     occupancy = np.array(snapshot["occupancy"], dtype=np.int8).reshape(rows, cols)
@@ -295,7 +296,8 @@ def assign_target(truck_id: str,
             pile_threshold    = 0.1,
             allow_lane        = True,
             safety_margin     = safety_margin,
-            other_truck_paths = other_truck_paths
+            other_truck_paths = other_truck_paths,
+            trailing_limit    = trailing_limit
         )
         if path is not None:
             return {
@@ -338,7 +340,8 @@ def assign_target(truck_id: str,
             pile_threshold    = 0.1,
             allow_lane        = True,
             safety_margin     = safety_margin,
-            other_truck_paths = other_truck_paths
+            other_truck_paths = other_truck_paths,
+            trailing_limit    = trailing_limit
         )
         if path is not None:
             return {
@@ -531,7 +534,8 @@ def _bfs_path(start, end, height, occupancy, rows, cols,
               reserved_by, truck_id="", other_trucks=None,
               pile_threshold=0.1, allow_lane=False,
               own_dump_center=None, dump_radius=3,
-              safety_margin=0, other_truck_paths=None):
+              safety_margin=0, other_truck_paths=None,
+              trailing_limit=None):
     """
     BFS from start → end.
     allow_lane=True means LANE cells are treated as passable (for seg3).
@@ -551,6 +555,14 @@ def _bfs_path(start, end, height, occupancy, rows, cols,
             return False
         if occ == OCCUPIED:
             return False
+
+        # Check trailing limit for road cells
+        if trailing_limit is not None:
+            if start[1] <= 10 and occ == HAUL_ROAD and c > trailing_limit:
+                return False
+            if start[1] >= 45 and occ == EXIT_ROAD and c > trailing_limit:
+                return False
+
         if (r, c) in other_trucks:
             return False
         owner = reserved_by.get((r, c))
@@ -572,7 +584,8 @@ def _bfs_path(start, end, height, occupancy, rows, cols,
             if occ == PILE or height[r, c] >= 0.1:
                 return False
             
-            # Enforce safety margin from any OTHER pile cell, EXCEPT when the cell is on a designated road/lane
+            # Enforce safety margin from any OTHER pile cell or OTHER truck footprint,
+            # EXCEPT when the cell is on a designated road/lane
             if safety_margin > 0 and occ not in (LANE, HAUL_ROAD, EXIT_ROAD):
                 for dr in range(-safety_margin, safety_margin + 1):
                     for dc in range(-safety_margin, safety_margin + 1):
@@ -589,6 +602,8 @@ def _bfs_path(start, end, height, occupancy, rows, cols,
                             
                             if not is_nb_own_dump:
                                 if occupancy[nr, nc] == PILE or height[nr, nc] >= 0.1:
+                                    return False
+                                if (nr, nc) in other_trucks:
                                     return False
         else:
             # For the truck's own dump, enforce normal/lenient limit to let it exit

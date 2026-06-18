@@ -6,7 +6,7 @@
 
 import heapq
 import math
-from typing import List, Tuple, Set
+from typing import List, Tuple, Set, Optional
 
 # Motion primitives – steering angles (degrees) and corresponding forward step distance.
 # We use a modest step of one cell length and three possible steering angles.
@@ -56,6 +56,7 @@ def hybrid_a_star(
     occupancy: List[List[int]],
     turning_radius: float,
     safety_margin: int = 1,
+    trailing_limit: Optional[int] = None,
 ) -> List[Tuple[int, int]]:
     """Compute a vehicle‑aware path using Hybrid A*.
 
@@ -69,6 +70,7 @@ def hybrid_a_star(
         turning. It is used to prune motion primitives that would violate the
         radius.
     safety_margin: extra cells around obstacles for a safety cushion.
+    trailing_limit: stopping column limit on road segments.
 
     Returns
     -------
@@ -93,12 +95,25 @@ def hybrid_a_star(
     for r in range(rows):
         for c in range(cols):
             occ = occupancy[r][c]
-            if occ in (1, 3, 4):
-                for mr in range(-safety_margin, safety_margin + 1):
-                    for mc in range(-safety_margin, safety_margin + 1):
-                        rr, cc = r + mr, c + mc
-                        if 0 <= rr < rows and 0 <= cc < cols:
-                            blocked_cells.add((rr, cc))
+            
+            is_past_limit = False
+            if trailing_limit is not None:
+                # Haul road is col <= 10. Cell type is 5.
+                if start[1] <= 10 and occ == 5 and c > trailing_limit:
+                    is_past_limit = True
+                # Exit road is col >= 45. Cell type is 6.
+                elif start[1] >= 45 and occ == 6 and c > trailing_limit:
+                    is_past_limit = True
+
+            if occ in (1, 3, 4) or is_past_limit:
+                blocked_cells.add((r, c))
+                # Only apply safety margin expansion to normal obstacles (1, 3, 4), not trailing_limit boundaries
+                if not is_past_limit:
+                    for mr in range(-safety_margin, safety_margin + 1):
+                        for mc in range(-safety_margin, safety_margin + 1):
+                            rr, cc = r + mr, c + mc
+                            if 0 <= rr < rows and 0 <= cc < cols:
+                                blocked_cells.add((rr, cc))
 
     open_set = []
     start_node = Node(start[0], start[1], start_theta, 0.0, _heuristic(start, goal))
